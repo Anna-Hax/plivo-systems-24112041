@@ -54,3 +54,16 @@ Receiver: `map[seq]payload` + mutex; recv goroutine ingests DATA (skip dupes); p
 | S2.3 | B | 200 | 5.60 | 1.06x | NO | 81 drops dominate; no FEC/NACK yet |
 
 **Takeaway:** Jitter buffer fixes playout scheduling (no more 100% miss from deadline timing); losses still cause misses. Next: Step 3 FEC.
+
+---
+
+## Step 3 — FEC XOR parity (N=6, 2026-07-23)
+
+Sender emits one `TypeFEC` parity packet per 6 DATA frames; receiver reconstructs a single missing frame per block before playout.
+
+| # | Profile | delay_ms | miss% | overhead | Valid | Notes |
+|---|---------|----------|-------|----------|-------|-------|
+| S3.1 | A | 200 | 0.53 | 1.23x | YES | down from 2.67% (S2.1); 8 misses vs ~40 drops |
+| S3.2 | B | 200 | 1.47 | 1.23x | NO | down from 5.60% (S2.3); multi-loss blocks still miss |
+
+**Takeaway:** FEC recovers most single losses under 2× budget (~1.23×). Profile B still needs NACK (Step 4) or higher delay.

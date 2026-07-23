@@ -19,7 +19,7 @@ const (
 	RecvToRelay    = 47003
 	RelayToSend    = 47004
 	RecvToPlayer   = 47020
-	FECBlockSize   = 4
+	FECBlockSize   = 6
 	MaxNackSeqs    = 16
 )
 
