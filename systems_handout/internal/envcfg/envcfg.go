@@ -3,6 +3,7 @@ package envcfg
 import (
 	"os"
 	"strconv"
+	"time"
 )
 
 type Config struct {
@@ -21,6 +22,12 @@ func Load() Config {
 
 func (c Config) NumFrames() int {
 	return int(c.DurationS * 1000 / 20)
+}
+
+func (c Config) T0Time() time.Time {
+	whole := int64(c.T0)
+	frac := c.T0 - float64(whole)
+	return time.Unix(whole, int64(frac*1e9))
 }
 
 func parseFloat(s string, def float64) float64 {
