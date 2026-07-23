@@ -55,4 +55,4 @@ python3 run.py --profile profiles/B.json --delay_ms 165
 | A       | 83       | 0.73  | 1.32×    | YES   |
 | B       | 165      | 1.00  | 1.54×    | YES   |
 
-Numbers from final validation in [RUNLOG.md](docs/RUNLOG.md). More detail: [NOTES.md](docs/NOTES.md), [SUMMARY.html](docs/SUMMARY.html).
+Numbers from final validation in [RUNLOG.md](docs/RUNLOG.md). More detail: [NOTES.md](docs/NOTES.md), [SUMMARY.html](https://plivo-flakynet-summary-24112041.netlify.app/SUMMARY.html) (also in [docs/SUMMARY.html](docs/SUMMARY.html)).
