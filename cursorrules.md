@@ -72,19 +72,19 @@ rules on every turn, without exception.
   DURATION_S; state must be consistent under an abrupt kill.
 
 ## Logging discipline
-- Every experiment (successful or not) gets one entry appended to RUNLOG.md:
+- Every experiment (successful or not) gets one entry appended to `docs/RUNLOG.md`:
   profile, delay_ms, miss %, overhead ratio, what changed, why. Do this
   automatically after every harness run in this project — don't wait to be
   asked, and don't skip failed/invalid runs (those are informative too).
-- Before proposing a new experiment, read the existing RUNLOG.md so we don't
+- Before proposing a new experiment, read the existing `docs/RUNLOG.md` so we don't
   repeat a configuration already tried.
 
 ## End-of-session deliverables
-- NOTES.md: max 10 sentences — design summary, the delay_ms we should be
+- `docs/NOTES.md`: max 10 sentences — design summary, the delay_ms we should be
   graded at, and what's known to break it. Keep it that short on purpose.
-- SUMMARY.html: written by you (the agent) at the end, summarizing the
+- `docs/SUMMARY.html`: written by you (the agent) at the end, summarizing the
   architecture and design decisions at a systems level, grounded in what
-  RUNLOG.md and the final diffs actually show — not what was originally
+  `docs/RUNLOG.md` and the final diffs actually show — not what was originally
   planned if it changed along the way.
 
 ## Before declaring done

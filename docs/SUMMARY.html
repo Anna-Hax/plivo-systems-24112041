@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FlakyNet UDP Transport — Architecture Summary</title>
+  <style>
+    :root { color-scheme: light; }
+    body {
+      font-family: Georgia, "Times New Roman", serif;
+      max-width: 820px;
+      margin: 2rem auto;
+      padding: 0 1.25rem;
+      line-height: 1.65;
+      color: #222;
+    }
+    h1 { font-size: 1.75rem; margin-bottom: 0.5rem; }
+    h2 {
+      font-size: 1.25rem;
+      margin-top: 2rem;
+      border-bottom: 1px solid #ccc;
+      padding-bottom: 0.25rem;
+    }
+    p, li { font-size: 1rem; }
+    code {
+      font-family: "Consolas", "Courier New", monospace;
+      font-size: 0.9em;
+      background: #f5f5f5;
+      padding: 0.1em 0.35em;
+      border-radius: 3px;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 1rem 0;
+      font-size: 0.95rem;
+    }
+    th, td {
+      border: 1px solid #ccc;
+      padding: 0.45rem 0.65rem;
+      text-align: left;
+    }
+    th { background: #f0f0f0; }
+    .mermaid { margin: 1.5rem 0; }
+    .note { font-size: 0.9rem; color: #555; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+  <script>mermaid.initialize({ startOnLoad: true });</script>
+</head>
+<body>
+
+  <h1>FlakyNet UDP Transport</h1>
+
+  <p>
+    The harness sends 164-byte audio frames (4-byte big-endian sequence number plus 160-byte
+    payload) to our sender every 20&nbsp;ms over UDP port&nbsp;47010. A hostile relay between
+    sender and receiver drops, duplicates, and delays packets. The receiver must deliver each
+    frame to the harness player on port&nbsp;47020 before deadline
+    <code>T0 + DELAY_MS + seq×20&nbsp;ms</code>, while keeping uplink overhead under 2×.
+    The Go implementation wraps frames in a custom 9-byte header protocol, adds XOR forward-error
+    correction (FEC) every four frames, and uses RTT-gated negative acknowledgements (NACK) for
+    losses FEC cannot fix. After I/O hardening (Step&nbsp;7), profile&nbsp;A
+    (<code>profiles/A.json</code>: 2% loss, 10–40&nbsp;ms relay delay) passes at
+    <strong>delay_ms&nbsp;=&nbsp;83</strong> with <strong>0.93% miss</strong> and
+    <strong>1.32× overhead</strong>. Profile&nbsp;B (5% loss, 20–80&nbsp;ms relay delay) passes at
+    <strong>delay_ms&nbsp;=&nbsp;165</strong> with <strong>1.00% miss</strong> and
+    <strong>1.52× overhead</strong>.
+  </p>
+
+  <h2>System architecture</h2>
+
+  <p>
+    Ports and directions match <code>internal/protocol/protocol.go</code> and the harness constants
+    in <code>common.py</code>. The relay is a separate harness process; student code never talks
+    to the source or player directly except through these UDP endpoints.
+  </p>
+
+  <div class="mermaid">
+flowchart LR
+  Source["Harness source\n164 B frames @ 20 ms"]
+  Sender["Sender\n(Go)"]
+  Relay["Hostile relay\nloss / dup / delay"]
+  Receiver["Receiver\n(Go)"]
+  Player["Harness player\nscores delivery"]
+
+  Source -->|"47010"| Sender
+  Sender -->|"47001 media"| Relay
+  Relay -->|"47002"| Receiver
+  Receiver -->|"47020"| Player
+  Receiver -->|"47003 feedback"| Relay
+  Relay -->|"47004"| Sender
+  </div>
+
+  <h2>Single-frame lifecycle</h2>
+
+  <p>
+    The diagram below reflects the actual control flow in
+    <code>cmd/sender/main.go</code> and <code>cmd/receiver/main.go</code>. Branches that do not
+    exist in code (e.g. multi-loss FEC recovery, unbounded NACK retries) are omitted.
+  </p>
+
+  <div class="mermaid">
+flowchart TD
+  A["Harness delivers frame seq\non :47010"] --> B["Sender: cache frame,\nenqueue to sendCh"]
+  B --> C["sendLoop: encode TypeData,\nwrite to relay :47001"]
+  C --> D{"seq completes\nFEC block of 4?"}
+  D -->|yes| E["sendLoop: XOR 4 payloads,\nencode TypeFEC, send"]
+  D -->|no| F["Relay forwards or drops"]
+  E --> F
+  F --> G["recvLoop on :47002"]
+  G --> H{"Packet type?"}
+  H -->|TypeData or TypeNACKReply| I["insert into jitter map;\nrecord one-way delay sample;\nattempt FEC recover for block"]
+  H -->|TypeFEC| J["store parity;\nrecover each missing seq\nin block if exactly 1 gap"]
+  I --> K["maybeNACKBlock:\nNACK missing seqs still\ngated by RTT + playoutLead"]
+  J --> K
+  K --> L["playoutLoop: sleep until\nT0 + DELAY_MS + seq×20ms − 5ms"]
+  L --> M{"Frame in buffer?"}
+  M -->|yes| N["take frame, write harness\nformat to player :47020"]
+  M -->|no, before deadline| O["recover(seq);\nif could-have-arrived and\ncanNACK → nackCh → :47003"]
+  O --> P["Sender nackLoop: lookup\n25-frame cache, send\nTypeNACKReply on :47001"]
+  P --> G
+  O --> M
+  M -->|deadline expired| Q["Frame missed — no delivery"]
+  </div>
+
+  <h2>Design decisions and why</h2>
+
+  <h3>Jitter buffer (map-based, adaptive margin)</h3>
+  <p>
+    The receiver does not use a fixed-depth ring buffer. Instead,
+    <code>JitterBuffer</code> holds <code>map[uint32][160]byte</code> plus per-block FEC state
+    (<code>cmd/receiver/main.go</code>). Late and out-of-order packets are accepted until playout;
+    duplicates and already-played sequences are dropped in <code>insert</code>.
+    Playout timing is driven by harness env vars (<code>T0</code>, <code>DELAY_MS</code>,
+    <code>DURATION_S</code> via <code>internal/envcfg</code>), not by packet arrival time alone.
+    Before NACKing, <code>frameCouldHaveArrived</code> checks that wall-clock time has passed
+    <code>expectedSendTime(seq) + jitterMargin</code>. The margin defaults to 60&nbsp;ms and is
+    replaced by the p99 one-way delay measured over the first 50 DATA/NACK-reply packets
+    (<code>jitterStats</code>). This adaptive margin was added in Step&nbsp;6 after NACKs never
+    fired on profile&nbsp;B because the playout loop started its retry window only 5&nbsp;ms
+    before deadline while the old gate required ~50&nbsp;ms of slack.
+  </p>
+
+  <h3>FEC + NACK blend</h3>
+  <p>
+    <strong>FEC (primary):</strong> <code>FECBlockSize = 4</code> in
+    <code>internal/protocol/protocol.go</code>. The sender accumulates four consecutive payloads,
+    XORs them, and emits one <code>TypeFEC</code> packet keyed to the block start sequence.
+    Overhead is ~1.32× on profile&nbsp;A (one extra packet per four frames, plus 9-byte headers).
+    The receiver reconstructs a missing frame only when <em>exactly one</em> slot in the block is
+    empty (<code>recoverBlockLocked</code>); two or more losses in the same block are not
+    XOR-recoverable.
+  </p>
+  <p>
+    <strong>NACK (secondary):</strong> Implemented on port&nbsp;47003 → relay → port&nbsp;47004.
+    NACKs are sent from two places: (1)&nbsp;<code>maybeNACKBlock</code> in the receive loop when
+    DATA or FEC arrives and gaps remain, and (2)&nbsp;the playout loop via a
+    <code>nackCh</code> channel handled by <code>nackSendLoop</code> (Step&nbsp;7 decoupling).
+    Gating in <code>canNACK</code>: at most <code>maxNackPerSeq = 2</code> attempts per sequence;
+    <code>time.Until(deadline) &gt; rttEstimate + playoutLeadMS</code> where
+    <code>playoutLeadMS = 5</code>; minimum 1× RTT between repeat NACKs for the same seq.
+    RTT is estimated from <code>TypeNACKReply</code> send timestamps (EWMA, initial 40&nbsp;ms).
+    The sender keeps a 25-frame LRU cache (<code>cacheLimit = 25</code>, not the 80 frames
+    mentioned in early NOTES.md) and retransmits cached payloads as
+    <code>TypeNACKReply</code> on the media path.
+  </p>
+  <p class="note">
+    <em>Discrepancy:</em> <code>NOTES.md</code> still describes an 80-frame cache, max 3 NACK
+    seqs, and RTT+10&nbsp;ms gating. The running code uses 25-frame cache,
+    <code>MaxNackSeqs = 16</code> per packet, <code>maxNackPerSeq = 2</code>, and
+    RTT&nbsp;+&nbsp;5&nbsp;ms (<code>playoutLeadMS</code>).
+  </p>
+
+  <h3>Concurrency model</h3>
+  <p>
+    <strong>Sender (3 goroutines after Step&nbsp;7):</strong>
+  </p>
+  <ul>
+    <li><code>harnessLoop</code> (main): reads :47010, updates frame cache, pushes
+        <code>harnessFrame</code> values into a buffered channel (<code>sendCh</code>, cap 32).</li>
+    <li><code>sendLoop</code>: drains <code>sendCh</code>, writes <code>TypeData</code> and
+        <code>TypeFEC</code> to the relay. Decouples harness read pacing from relay write latency.</li>
+    <li><code>nackLoop</code>: listens on :47004, decodes <code>TypeNACK</code>, replies from cache
+        on the media socket.</li>
+  </ul>
+  <p>
+    <strong>Receiver (3 goroutines):</strong>
+  </p>
+  <ul>
+    <li><code>recvLoop</code>: single ingress point for media; updates jitter buffer, runs FEC
+        recovery, and may emit batch NACKs directly on the feedback socket.</li>
+    <li><code>playoutLoop</code>: sequential frame scheduler; sleeps until 5&nbsp;ms before each
+        deadline, polls buffer, enqueues per-seq NACKs to <code>nackCh</code> without blocking on
+        UDP I/O.</li>
+    <li><code>nackSendLoop</code>: drains <code>nackCh</code> (cap 16) and writes
+        <code>TypeNACK</code> packets. Added in Step&nbsp;7 so playout timing is not perturbed by
+        feedback writes.</li>
+  </ul>
+  <p>
+    Shared state (<code>JitterBuffer</code>, <code>nackState</code>, <code>jitterStats</code>) is
+    protected by mutexes. No lock-free structures; simplicity over contention tuning at 50&nbsp;fps.
+  </p>
+
+  <h3>Wire format</h3>
+  <p>
+    9-byte big-endian header: <code>seq (u32) | type (u8) | send_time_ms (u32)</code>, followed by
+    payload. Types: DATA=0, FEC=1, NACK=2, NACKReply=3. Harness frames remain 4+160 bytes on
+    :47010 and :47020; the custom header applies only on the relay path (:47001/:47002).
+  </p>
+
+  <h2>Measured results</h2>
+
+  <p>
+    Values taken from Step&nbsp;7 (I/O hardening) in <code>RUNLOG.md</code>. These are the final
+    recorded runs for each profile; no profile&nbsp;C exists in the test matrix.
+  </p>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Profile</th>
+        <th>Harness config</th>
+        <th>delay_ms</th>
+        <th>miss%</th>
+        <th>overhead</th>
+        <th>Valid</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>A (<code>profiles/A.json</code>)</td>
+        <td>2% loss, 10–40&nbsp;ms delay, 0.5% dup</td>
+        <td>83</td>
+        <td>0.93</td>
+        <td>1.32×</td>
+        <td>YES</td>
+        <td>S7.1 — post-hardening confirmation</td>
+      </tr>
+      <tr>
+        <td>B (<code>profiles/B.json</code>)</td>
+        <td>5% loss, 20–80&nbsp;ms delay, 1% dup</td>
+        <td>160</td>
+        <td>1.13</td>
+        <td>1.51×</td>
+        <td>NO</td>
+        <td>S7.2 — seed variance; miss above 1% cap</td>
+      </tr>
+      <tr>
+        <td>B</td>
+        <td>same</td>
+        <td>165</td>
+        <td>1.00</td>
+        <td>1.52×</td>
+        <td>YES</td>
+        <td>S7.3 — recommended grading delay for B</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p class="note">
+    Step&nbsp;6 found profile&nbsp;B valid at delay_ms&nbsp;=&nbsp;160 (0.93% miss, S6.8), but
+    Step&nbsp;7 showed seed variance can push 160&nbsp;ms over the 1% cap (S7.2). Grading uses
+    165&nbsp;ms for a safer margin. Profile&nbsp;A's lowest validated delay remains 83&nbsp;ms
+    (S5.4/S7.1); <code>NOTES.md</code> still recommends 85&nbsp;ms from an earlier sweep.
+  </p>
+
+  <h2>Known limitations</h2>
+
+  <ul>
+    <li>
+      <strong>Single-loss FEC blocks:</strong> XOR with one parity bit recovers at most one missing
+      frame per 4-frame block. Two or more losses in the same block require NACK retrieval before
+      the playout deadline. On profile&nbsp;B, parity arrives ~80&nbsp;ms after the first frame in
+      a block (four frames × 20&nbsp;ms); if <code>DELAY_MS</code> is too low, the earliest
+      sequence in a burst-loss block may not have enough slack for RTT + NACK round-trip by the
+      time FEC reveals the gap (documented as the burst-loss failure mode in RUNLOG Step&nbsp;6).
+    </li>
+    <li>
+      <strong>Small retransmit cache:</strong> The sender retains only the last 25 frames. Late
+      NACKs for sequences already evicted from cache cannot be retransmitted even if time remains
+      before deadline.
+    </li>
+    <li>
+      <strong>Overhead budget pressure:</strong> NACK traffic and retransmits count toward the 2×
+      uplink byte cap. Aggressive NACK batching (up to 16 seqs per packet) can still inflate
+      overhead and alter relay drop statistics; the implementation deliberately throttles with RTT
+      spacing and a 2-try cap per sequence.
+    </li>
+    <li>
+      <strong>Windows UDP port reuse:</strong> As noted in <code>NOTES.md</code>, stale
+      sender/receiver processes can hold :47002/:47010/:47004 between runs, causing bind failures.
+      Processes must be killed before re-running the harness.
+    </li>
+    <li>
+      <strong>Harness-only validation:</strong> RTT and jitter estimates assume localhost relay
+      behaviour; no production congestion control, encryption, or cross-host clock sync.
+    </li>
+  </ul>
+
+</body>
+</html>
