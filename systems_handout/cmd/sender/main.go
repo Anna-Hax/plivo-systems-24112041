@@ -18,6 +18,11 @@ type frameCache struct {
 	order  []uint32
 }
 
+type harnessFrame struct {
+	seq     uint32
+	payload [protocol.PayloadBytes]byte
+}
+
 func newFrameCache() *frameCache {
 	return &frameCache{
 		frames: make(map[uint32][protocol.PayloadBytes]byte),
@@ -69,25 +74,20 @@ func main() {
 	defer feedbackConn.Close()
 
 	cache := newFrameCache()
+	sendCh := make(chan harnessFrame, 32)
+
 	go nackLoop(feedbackConn, relayConn, cache)
+	go sendLoop(relayConn, sendCh)
 
-	var blockBuf [protocol.FECBlockSize][protocol.PayloadBytes]byte
-	var blockCount int
-	var blockStart uint32
-
-	sendFEC := func(nowMs uint32) {
-		slices := make([][]byte, protocol.FECBlockSize)
-		for i := 0; i < protocol.FECBlockSize; i++ {
-			slices[i] = blockBuf[i][:]
-		}
-		parity := protocol.XORPayloads(slices...)
-		fecPkt := protocol.EncodePacket(blockStart, protocol.TypeFEC, nowMs, parity[:])
-		_, _ = relayConn.Write(fecPkt)
-	}
-
-	buf := make([]byte, 2048)
 	endTime := time.Now().Add(time.Duration(cfg.DurationS+2) * time.Second)
+	harnessLoop(harnessConn, cache, sendCh, endTime)
+	close(sendCh)
 
+	time.Sleep(200 * time.Millisecond)
+}
+
+func harnessLoop(harnessConn *net.UDPConn, cache *frameCache, sendCh chan<- harnessFrame, endTime time.Time) {
+	buf := make([]byte, 2048)
 	for time.Now().Before(endTime) {
 		_ = harnessConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		n, _, err := harnessConn.ReadFromUDP(buf)
@@ -103,18 +103,37 @@ func main() {
 		var fixed [protocol.PayloadBytes]byte
 		copy(fixed[:], payload)
 		cache.put(seq, fixed)
+		sendCh <- harnessFrame{seq: seq, payload: fixed}
+	}
+}
 
+func sendLoop(relayConn *net.UDPConn, sendCh <-chan harnessFrame) {
+	var blockBuf [protocol.FECBlockSize][protocol.PayloadBytes]byte
+	var blockCount int
+	var blockStart uint32
+
+	sendFEC := func(nowMs uint32) {
+		slices := make([][]byte, protocol.FECBlockSize)
+		for i := 0; i < protocol.FECBlockSize; i++ {
+			slices[i] = blockBuf[i][:]
+		}
+		parity := protocol.XORPayloads(slices...)
+		fecPkt := protocol.EncodePacket(blockStart, protocol.TypeFEC, nowMs, parity[:])
+		_, _ = relayConn.Write(fecPkt)
+	}
+
+	for frame := range sendCh {
 		nowMs := uint32(time.Now().UnixMilli())
-		pkt := protocol.EncodePacket(seq, protocol.TypeData, nowMs, fixed[:])
+		pkt := protocol.EncodePacket(frame.seq, protocol.TypeData, nowMs, frame.payload[:])
 		if _, err := relayConn.Write(pkt); err != nil {
 			log.Printf("relay write: %v", err)
 		}
 
 		if blockCount == 0 {
-			blockStart = protocol.BlockStart(seq)
+			blockStart = protocol.BlockStart(frame.seq)
 		}
-		if idx := int(seq - blockStart); idx >= 0 && idx < protocol.FECBlockSize {
-			blockBuf[idx] = fixed
+		if idx := int(frame.seq - blockStart); idx >= 0 && idx < protocol.FECBlockSize {
+			blockBuf[idx] = frame.payload
 		}
 		blockCount++
 		if blockCount >= protocol.FECBlockSize {
