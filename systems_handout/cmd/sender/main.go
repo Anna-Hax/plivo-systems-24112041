@@ -3,11 +3,49 @@ package main
 import (
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"flakynet/internal/envcfg"
 	"flakynet/internal/protocol"
 )
+
+const cacheLimit = 25
+
+type frameCache struct {
+	mu     sync.Mutex
+	frames map[uint32][protocol.PayloadBytes]byte
+	order  []uint32
+}
+
+func newFrameCache() *frameCache {
+	return &frameCache{
+		frames: make(map[uint32][protocol.PayloadBytes]byte),
+		order:  make([]uint32, 0, cacheLimit),
+	}
+}
+
+func (c *frameCache) put(seq uint32, payload [protocol.PayloadBytes]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.frames[seq]; ok {
+		return
+	}
+	c.frames[seq] = payload
+	c.order = append(c.order, seq)
+	for len(c.order) > cacheLimit {
+		old := c.order[0]
+		c.order = c.order[1:]
+		delete(c.frames, old)
+	}
+}
+
+func (c *frameCache) get(seq uint32) ([protocol.PayloadBytes]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.frames[seq]
+	return p, ok
+}
 
 func main() {
 	cfg := envcfg.Load()
@@ -23,6 +61,15 @@ func main() {
 		log.Fatalf("dial relay: %v", err)
 	}
 	defer relayConn.Close()
+
+	feedbackConn, err := net.ListenUDP("udp", protocol.MustUDPAddr(protocol.Localhost, protocol.RelayToSend))
+	if err != nil {
+		log.Fatalf("bind feedback: %v", err)
+	}
+	defer feedbackConn.Close()
+
+	cache := newFrameCache()
+	go nackLoop(feedbackConn, relayConn, cache)
 
 	var blockBuf [protocol.FECBlockSize][protocol.PayloadBytes]byte
 	var blockCount int
@@ -55,6 +102,7 @@ func main() {
 
 		var fixed [protocol.PayloadBytes]byte
 		copy(fixed[:], payload)
+		cache.put(seq, fixed)
 
 		nowMs := uint32(time.Now().UnixMilli())
 		pkt := protocol.EncodePacket(seq, protocol.TypeData, nowMs, fixed[:])
@@ -77,5 +125,31 @@ func main() {
 
 	if blockCount > 0 {
 		sendFEC(uint32(time.Now().UnixMilli()))
+	}
+}
+
+func nackLoop(feedbackConn, relayConn *net.UDPConn, cache *frameCache) {
+	buf := make([]byte, 2048)
+	for {
+		_ = feedbackConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, _, err := feedbackConn.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		_, pktType, _, payload, err := protocol.DecodeHeader(buf[:n])
+		if err != nil || pktType != protocol.TypeNACK {
+			continue
+		}
+		missing, err := protocol.DecodeNACK(payload)
+		if err != nil {
+			continue
+		}
+		nowMs := uint32(time.Now().UnixMilli())
+		for _, seq := range missing {
+			if p, ok := cache.get(seq); ok {
+				reply := protocol.EncodePacket(seq, protocol.TypeNACKReply, nowMs, p[:])
+				_, _ = relayConn.Write(reply)
+			}
+		}
 	}
 }

@@ -1,7 +1,7 @@
 # RUNLOG
 
 All runs: `python run.py --profile ... --delay_ms N --sender_cmd sender.exe --receiver_cmd receiver.exe`  
-(Go implementation: FEC block=4, sparse NACK, custom 9-byte header + 160B payload)
+(Go implementation: FEC block=4, gated NACK, custom 9-byte header + 160B payload)
 
 ## Baseline (reference — naive C passthrough, not built)
 
@@ -23,9 +23,9 @@ Expected INVALID on both profiles at low delay_ms.
 
 ```bash
 cd systems_handout
-make
-python3 run.py --profile profiles/A.json --delay_ms 85
-python3 run.py --profile profiles/B.json --delay_ms 140   # tune upward if INVALID
+go build -o sender.exe ./cmd/sender && go build -o receiver.exe ./cmd/receiver
+python run.py --profile profiles/A.json --delay_ms 83
+python run.py --profile profiles/B.json --delay_ms 220   # tune upward in Step 6 if INVALID
 ```
 
 ---
@@ -67,3 +67,37 @@ Sender emits one `TypeFEC` parity packet per 6 DATA frames; receiver reconstruct
 | S3.2 | B | 200 | 1.47 | 1.23x | NO | down from 5.60% (S2.3); multi-loss blocks still miss |
 
 **Takeaway:** FEC recovers most single losses under 2× budget (~1.23×). Profile B still needs NACK (Step 4) or higher delay.
+
+---
+
+## Step 4 — NACK / retransmit (2026-07-23)
+
+Receiver sends gated NACKs on `:47003` when `time_to_deadline > RTT + 10ms` (max 2 tries/seq). Sender caches last 25 frames, replies on `:47004` with `TypeNACKReply`.
+
+| # | Profile | delay_ms | miss% | overhead | Valid | Notes |
+|---|---------|----------|-------|----------|-------|-------|
+| S4.1 | A | 200 | 0.60 | 1.23x | YES | similar to S3.1; 0 down_bytes (NACKs rarely needed on A) |
+| S4.2 | B | 200 | 1.40 | 1.23x | NO | slight improvement vs S3.2 (1.47%); multi-loss still exceeds FEC |
+
+**Takeaway:** NACK path wired; profile B still INVALID at 200ms — tune delay or NACK gating in Step 5.
+
+---
+
+## Step 5 — Profile A delay sweep + FEC block tune (2026-07-23)
+
+**Sweep FEC-6 (no code change):** valid only at delay_ms ≥ 108; invalid at 105 (1.07%) and below.
+
+**Tune:** `FECBlockSize` 6 → 4 (~1.32× overhead). Re-sweep profile A.
+
+| # | Profile | delay_ms | miss% | overhead | Valid | Notes |
+|---|---------|----------|-------|----------|-------|-------|
+| S5.1 | A | 108 | 1.00 | 1.23x | YES | FEC-6 minimum valid (at cap) |
+| S5.2 | A | 105 | 1.07 | 1.23x | NO | FEC-6 back off one step |
+| S5.3 | A | 82 | 1.07 | 1.32x | NO | FEC-4 invalid |
+| S5.4 | A | 83 | 0.73 | 1.32x | YES | **best A: lowest valid delay** |
+| S5.5 | A | 85 | 0.80 | 1.32x | YES | comfortable margin |
+| S5.6 | B | 83 | 5.53 | 1.32x | NO | same delay as A — too low for B |
+| S5.7 | B | 160 | 1.13 | 1.32x | NO | FEC-4 still over 1% cap on B |
+| S5.8 | B | 200 | 1.20 | 1.32x | NO | needs Step 6 B sweep / NACK tuning |
+
+**Takeaway:** Profile A valid at **delay_ms=83** (FEC-4 + NACK). Profile B still INVALID — Step 6.

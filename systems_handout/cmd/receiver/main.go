@@ -10,7 +10,11 @@ import (
 	"flakynet/internal/protocol"
 )
 
-const playoutLeadMS = 5
+const (
+	playoutLeadMS  = 5
+	nackMarginMS   = 10
+	maxNackPerSeq  = 2
+)
 
 type fecBlock struct {
 	payloads  map[uint32][protocol.PayloadBytes]byte
@@ -25,11 +29,26 @@ type JitterBuffer struct {
 	fecBlocks map[uint32]fecBlock
 }
 
+type nackState struct {
+	mu          sync.Mutex
+	tries       map[uint32]int
+	lastNack    map[uint32]time.Time
+	rttEstimate time.Duration
+}
+
 func newJitterBuffer() *JitterBuffer {
 	return &JitterBuffer{
 		frames:    make(map[uint32][protocol.PayloadBytes]byte),
 		played:    make(map[uint32]bool),
 		fecBlocks: make(map[uint32]fecBlock),
+	}
+}
+
+func newNackState() *nackState {
+	return &nackState{
+		tries:       make(map[uint32]int),
+		lastNack:    make(map[uint32]time.Time),
+		rttEstimate: 40 * time.Millisecond,
 	}
 }
 
@@ -107,6 +126,16 @@ func (jb *JitterBuffer) recover(seq uint32) {
 	jb.recoverBlockLocked(protocol.BlockStart(seq))
 }
 
+func (jb *JitterBuffer) has(seq uint32) bool {
+	jb.mu.Lock()
+	defer jb.mu.Unlock()
+	if jb.played[seq] {
+		return true
+	}
+	_, ok := jb.frames[seq]
+	return ok
+}
+
 func (jb *JitterBuffer) take(seq uint32) ([protocol.PayloadBytes]byte, bool) {
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
@@ -120,6 +149,43 @@ func (jb *JitterBuffer) take(seq uint32) ([protocol.PayloadBytes]byte, bool) {
 	jb.played[seq] = true
 	delete(jb.frames, seq)
 	return payload, true
+}
+
+func (ns *nackState) canNACK(seq uint32, deadline time.Time) bool {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if ns.tries[seq] >= maxNackPerSeq {
+		return false
+	}
+	margin := ns.rttEstimate + nackMarginMS*time.Millisecond
+	if time.Until(deadline) <= margin {
+		return false
+	}
+	if t, ok := ns.lastNack[seq]; ok && time.Since(t) < ns.rttEstimate*2 {
+		return false
+	}
+	return true
+}
+
+func (ns *nackState) noteNACK(seq uint32) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	ns.tries[seq]++
+	ns.lastNack[seq] = time.Now()
+}
+
+func (ns *nackState) updateRTT(sendTimeMs uint32) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	rtt := time.Since(time.UnixMilli(int64(sendTimeMs)))
+	if rtt <= 0 || rtt > 2*time.Second {
+		return
+	}
+	if ns.rttEstimate == 0 {
+		ns.rttEstimate = rtt
+		return
+	}
+	ns.rttEstimate = (ns.rttEstimate*3 + rtt) / 4
 }
 
 func playoutDeadline(cfg envcfg.Config, seq uint32) time.Time {
@@ -140,6 +206,12 @@ func main() {
 	}
 	defer mediaConn.Close()
 
+	feedbackConn, err := net.DialUDP("udp", nil, protocol.MustUDPAddr(protocol.Localhost, protocol.RecvToRelay))
+	if err != nil {
+		log.Fatalf("dial feedback: %v", err)
+	}
+	defer feedbackConn.Close()
+
 	playerConn, err := net.DialUDP("udp", nil, protocol.MustUDPAddr(protocol.Localhost, protocol.RecvToPlayer))
 	if err != nil {
 		log.Fatalf("dial player: %v", err)
@@ -147,8 +219,9 @@ func main() {
 	defer playerConn.Close()
 
 	jb := newJitterBuffer()
-	go recvLoop(mediaConn, jb)
-	go playoutLoop(cfg, jb, playerConn, nFrames)
+	nack := newNackState()
+	go recvLoop(mediaConn, jb, nack)
+	go playoutLoop(cfg, jb, nack, feedbackConn, playerConn, nFrames)
 
 	end := cfg.T0Time().Add(time.Duration(cfg.DurationS+2) * time.Second)
 	for time.Now().Before(end) {
@@ -156,7 +229,7 @@ func main() {
 	}
 }
 
-func recvLoop(conn *net.UDPConn, jb *JitterBuffer) {
+func recvLoop(conn *net.UDPConn, jb *JitterBuffer, nack *nackState) {
 	buf := make([]byte, 2048)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
@@ -165,19 +238,22 @@ func recvLoop(conn *net.UDPConn, jb *JitterBuffer) {
 			continue
 		}
 
-		seq, pktType, _, payload, err := protocol.DecodeHeader(buf[:n])
+		seq, pktType, sendTimeMs, payload, err := protocol.DecodeHeader(buf[:n])
 		if err != nil {
 			continue
 		}
 
 		switch pktType {
-		case protocol.TypeData:
+		case protocol.TypeData, protocol.TypeNACKReply:
 			if len(payload) < protocol.PayloadBytes {
 				continue
 			}
 			var fixed [protocol.PayloadBytes]byte
 			copy(fixed[:], payload[:protocol.PayloadBytes])
 			jb.insert(seq, fixed)
+			if pktType == protocol.TypeNACKReply {
+				nack.updateRTT(sendTimeMs)
+			}
 			jb.recover(seq)
 
 		case protocol.TypeFEC:
@@ -194,7 +270,7 @@ func recvLoop(conn *net.UDPConn, jb *JitterBuffer) {
 	}
 }
 
-func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, player *net.UDPConn, nFrames int) {
+func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, nack *nackState, feedback *net.UDPConn, player *net.UDPConn, nFrames int) {
 	for seq := uint32(0); seq < uint32(nFrames); seq++ {
 		deadline := playoutDeadline(cfg, seq)
 		sendAt := deadline.Add(-playoutLeadMS * time.Millisecond)
@@ -208,6 +284,11 @@ func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, player *net.UDPConn, nFram
 		for !ok && time.Now().Before(deadline) {
 			jb.recover(seq)
 			payload, ok = jb.take(seq)
+			if !ok && !jb.has(seq) && nack.canNACK(seq, deadline) {
+				pkt := protocol.EncodeNACK([]uint32{seq}, uint32(time.Now().UnixMilli()))
+				_, _ = feedback.Write(pkt)
+				nack.noteNACK(seq)
+			}
 			if !ok {
 				time.Sleep(1 * time.Millisecond)
 			}
