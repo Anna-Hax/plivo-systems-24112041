@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -11,9 +12,10 @@ import (
 )
 
 const (
-	playoutLeadMS  = 5
-	nackMarginMS   = 10
-	maxNackPerSeq  = 2
+	playoutLeadMS     = 5
+	defaultJitterMS   = 60
+	jitterSampleCount = 50
+	maxNackPerSeq     = 2
 )
 
 type fecBlock struct {
@@ -36,6 +38,13 @@ type nackState struct {
 	rttEstimate time.Duration
 }
 
+type jitterStats struct {
+	mu      sync.Mutex
+	samples []time.Duration
+	margin  time.Duration
+	done    bool
+}
+
 func newJitterBuffer() *JitterBuffer {
 	return &JitterBuffer{
 		frames:    make(map[uint32][protocol.PayloadBytes]byte),
@@ -50,6 +59,49 @@ func newNackState() *nackState {
 		lastNack:    make(map[uint32]time.Time),
 		rttEstimate: 40 * time.Millisecond,
 	}
+}
+
+func newJitterStats() *jitterStats {
+	return &jitterStats{}
+}
+
+func (js *jitterStats) record(sendTimeMs uint32) {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	if js.done {
+		return
+	}
+	delay := time.Since(time.UnixMilli(int64(sendTimeMs)))
+	if delay <= 0 || delay > 2*time.Second {
+		return
+	}
+	js.samples = append(js.samples, delay)
+	if len(js.samples) >= jitterSampleCount {
+		js.margin = percentile99(js.samples)
+		js.done = true
+	}
+}
+
+func (js *jitterStats) marginMS() time.Duration {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	if js.margin > 0 {
+		return js.margin
+	}
+	return defaultJitterMS * time.Millisecond
+}
+
+func percentile99(samples []time.Duration) time.Duration {
+	if len(samples) == 0 {
+		return defaultJitterMS * time.Millisecond
+	}
+	sorted := append([]time.Duration(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	idx := (len(sorted)*99 + 99) / 100
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
 }
 
 func (jb *JitterBuffer) insert(seq uint32, payload [protocol.PayloadBytes]byte) {
@@ -136,6 +188,22 @@ func (jb *JitterBuffer) has(seq uint32) bool {
 	return ok
 }
 
+func (jb *JitterBuffer) missingInBlock(bs uint32) []uint32 {
+	jb.mu.Lock()
+	defer jb.mu.Unlock()
+	var missing []uint32
+	for i := uint32(0); i < protocol.FECBlockSize; i++ {
+		seq := bs + i
+		if jb.played[seq] {
+			continue
+		}
+		if _, ok := jb.frames[seq]; !ok {
+			missing = append(missing, seq)
+		}
+	}
+	return missing
+}
+
 func (jb *JitterBuffer) take(seq uint32) ([protocol.PayloadBytes]byte, bool) {
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
@@ -151,17 +219,25 @@ func (jb *JitterBuffer) take(seq uint32) ([protocol.PayloadBytes]byte, bool) {
 	return payload, true
 }
 
-func (ns *nackState) canNACK(seq uint32, deadline time.Time) bool {
+func expectedSendTime(cfg envcfg.Config, seq uint32) time.Time {
+	return cfg.T0Time().Add(time.Duration(seq) * protocol.FrameMS * time.Millisecond)
+}
+
+func frameCouldHaveArrived(cfg envcfg.Config, seq uint32, jitter *jitterStats) bool {
+	return !time.Now().Before(expectedSendTime(cfg, seq).Add(jitter.marginMS()))
+}
+
+func (ns *nackState) canNACK(seq uint32, deadline time.Time, jitter *jitterStats) bool {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if ns.tries[seq] >= maxNackPerSeq {
 		return false
 	}
-	margin := ns.rttEstimate + nackMarginMS*time.Millisecond
-	if time.Until(deadline) <= margin {
+	cutoff := ns.rttEstimate + playoutLeadMS*time.Millisecond
+	if time.Until(deadline) <= cutoff {
 		return false
 	}
-	if t, ok := ns.lastNack[seq]; ok && time.Since(t) < ns.rttEstimate*2 {
+	if t, ok := ns.lastNack[seq]; ok && time.Since(t) < ns.rttEstimate {
 		return false
 	}
 	return true
@@ -220,8 +296,9 @@ func main() {
 
 	jb := newJitterBuffer()
 	nack := newNackState()
-	go recvLoop(mediaConn, jb, nack)
-	go playoutLoop(cfg, jb, nack, feedbackConn, playerConn, nFrames)
+	jitter := newJitterStats()
+	go recvLoop(cfg, mediaConn, jb, nack, jitter, feedbackConn)
+	go playoutLoop(cfg, jb, nack, jitter, feedbackConn, playerConn, nFrames)
 
 	end := cfg.T0Time().Add(time.Duration(cfg.DurationS+2) * time.Second)
 	for time.Now().Before(end) {
@@ -229,7 +306,31 @@ func main() {
 	}
 }
 
-func recvLoop(conn *net.UDPConn, jb *JitterBuffer, nack *nackState) {
+func maybeNACKBlock(cfg envcfg.Config, jb *JitterBuffer, nack *nackState, jitter *jitterStats, feedback *net.UDPConn, blockStart uint32) {
+	missing := jb.missingInBlock(blockStart)
+	if len(missing) == 0 {
+		return
+	}
+	var toNack []uint32
+	for _, seq := range missing {
+		if !frameCouldHaveArrived(cfg, seq, jitter) {
+			continue
+		}
+		if nack.canNACK(seq, playoutDeadline(cfg, seq), jitter) {
+			toNack = append(toNack, seq)
+		}
+	}
+	if len(toNack) == 0 {
+		return
+	}
+	pkt := protocol.EncodeNACK(toNack, uint32(time.Now().UnixMilli()))
+	_, _ = feedback.Write(pkt)
+	for _, seq := range toNack {
+		nack.noteNACK(seq)
+	}
+}
+
+func recvLoop(cfg envcfg.Config, conn *net.UDPConn, jb *JitterBuffer, nack *nackState, jitter *jitterStats, feedback *net.UDPConn) {
 	buf := make([]byte, 2048)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
@@ -248,6 +349,7 @@ func recvLoop(conn *net.UDPConn, jb *JitterBuffer, nack *nackState) {
 			if len(payload) < protocol.PayloadBytes {
 				continue
 			}
+			jitter.record(sendTimeMs)
 			var fixed [protocol.PayloadBytes]byte
 			copy(fixed[:], payload[:protocol.PayloadBytes])
 			jb.insert(seq, fixed)
@@ -255,6 +357,7 @@ func recvLoop(conn *net.UDPConn, jb *JitterBuffer, nack *nackState) {
 				nack.updateRTT(sendTimeMs)
 			}
 			jb.recover(seq)
+			maybeNACKBlock(cfg, jb, nack, jitter, feedback, protocol.BlockStart(seq))
 
 		case protocol.TypeFEC:
 			if len(payload) < protocol.PayloadBytes {
@@ -266,11 +369,12 @@ func recvLoop(conn *net.UDPConn, jb *JitterBuffer, nack *nackState) {
 			for i := uint32(0); i < protocol.FECBlockSize; i++ {
 				jb.recover(seq + i)
 			}
+			maybeNACKBlock(cfg, jb, nack, jitter, feedback, seq)
 		}
 	}
 }
 
-func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, nack *nackState, feedback *net.UDPConn, player *net.UDPConn, nFrames int) {
+func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, nack *nackState, jitter *jitterStats, feedback *net.UDPConn, player *net.UDPConn, nFrames int) {
 	for seq := uint32(0); seq < uint32(nFrames); seq++ {
 		deadline := playoutDeadline(cfg, seq)
 		sendAt := deadline.Add(-playoutLeadMS * time.Millisecond)
@@ -284,7 +388,7 @@ func playoutLoop(cfg envcfg.Config, jb *JitterBuffer, nack *nackState, feedback 
 		for !ok && time.Now().Before(deadline) {
 			jb.recover(seq)
 			payload, ok = jb.take(seq)
-			if !ok && !jb.has(seq) && nack.canNACK(seq, deadline) {
+			if !ok && !jb.has(seq) && frameCouldHaveArrived(cfg, seq, jitter) && nack.canNACK(seq, deadline, jitter) {
 				pkt := protocol.EncodeNACK([]uint32{seq}, uint32(time.Now().UnixMilli()))
 				_, _ = feedback.Write(pkt)
 				nack.noteNACK(seq)

@@ -25,7 +25,7 @@ Expected INVALID on both profiles at low delay_ms.
 cd systems_handout
 go build -o sender.exe ./cmd/sender && go build -o receiver.exe ./cmd/receiver
 python run.py --profile profiles/A.json --delay_ms 83
-python run.py --profile profiles/B.json --delay_ms 220   # tune upward in Step 6 if INVALID
+python run.py --profile profiles/B.json --delay_ms 160   # minimum valid after Step 6
 ```
 
 ---
@@ -101,3 +101,35 @@ Receiver sends gated NACKs on `:47003` when `time_to_deadline > RTT + 10ms` (max
 | S5.8 | B | 200 | 1.20 | 1.32x | NO | needs Step 6 B sweep / NACK tuning |
 
 **Takeaway:** Profile A valid at **delay_ms=83** (FEC-4 + NACK). Profile B still INVALID — Step 6.
+
+---
+
+## Step 6 — Profile B sweep + adaptive NACK (2026-07-23)
+
+**Root cause:** NACK never fired — playout loop started retry only 5ms before deadline while `canNACK` required RTT+margin (~50ms) slack. `down_bytes` was always 0.
+
+**Fix:** (1) Adaptive jitter margin from p99 one-way delay over first 50 packets. (2) Recv-side batch NACK on FEC arrival and on DATA when block has gaps. (3) Separate NACK cutoff (`RTT + playoutLead`) vs early-wait margin. (4) Guard: don't NACK before frame could have arrived.
+
+**Pre-fix B sweep (NACK dead):**
+
+| # | Profile | delay_ms | miss% | overhead | Valid | Notes |
+|---|---------|----------|-------|----------|-------|-------|
+| S6.1 | B | 220 | 1.27 | 1.32x | NO | down_bytes=0 |
+| S6.2 | B | 260 | — | — | — | port conflict, skipped |
+| S6.3 | B | 300 | 1.20 | 1.32x | NO | delay alone doesn't help |
+
+**Post-fix B sweep:**
+
+| # | Profile | delay_ms | miss% | overhead | Valid | Notes |
+|---|---------|----------|-------|----------|-------|-------|
+| S6.4 | B | 120 | 2.27 | 1.75x | NO | early playout wait caused cascade (reverted) |
+| S6.5 | B | 140 | 2.00 | 1.53x | NO | NACK active, delay too low |
+| S6.6 | B | 155 | 1.80 | 1.55x | NO | |
+| S6.7 | B | 158 | 1.33 | 1.52x | NO | |
+| S6.8 | B | 160 | 0.93 | 1.53x | YES | **best B (first run)** |
+| S6.9 | B | 160 | 1.00 | 1.52x | YES | at cap; seed variance |
+| S6.10 | A | 83 | 0.67 | 1.32x | YES | no regression |
+
+**Burst-loss failure mode:** XOR FEC-4 recovers at most **one** missing frame per block. Two or more losses in the same 4-frame block are unrecoverable by FEC alone; recv-side NACK must retrieve them before deadline. If `delay_ms` is too low, the earliest seq in a block may have insufficient slack for RTT+NACK by the time the FEC parity arrives (~80ms after block start on profile B).
+
+**Takeaway:** Profile B valid at **delay_ms=160** (FEC-4 + adaptive NACK). Profile A remains **delay_ms=83**.
